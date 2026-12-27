@@ -541,6 +541,35 @@
 		};
 
 		/*
+		 * SPI2 and the headphone/microphone codec, a CS42L81 (the ADT's
+		 * spi2/audio-codec, 'audio-control,cs42l81';
+		 * docs/research/p105-cs42l81.md).  The ADT's function-spi_cs0
+		 * is GPIO 0x0d03 = pin 107.  The divider is the one the codec
+		 * was brought up with from userspace (tools/audio/cs42l81-spi.sh,
+		 * CLKDIV 0x96).  Its MCLK is I2S0's, from the headphone audio
+		 * node below.
+		 */
+		spi2: spi@2200000 {
+			compatible = "apple,s5l8940x-spi";
+			reg = <0x2200000 0x1000>;
+			interrupts = <30>;
+			clocks = <&spi2_ps>;
+			cs-gpios = <&gpio 107 0>;
+			apple,clkdiv = <150>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			hp_codec: codec@0 {
+				compatible = "cirrus,cs42l81";
+				reg = <0>;
+				spi-max-frequency = <1000000>;
+				clocks = <&audio_hp>;
+				clock-names = "mclk";
+			};
+		};
+
+		/*
 		 * Watchdog block -- used here as the system TICK, not as a watchdog.
 		 *
 		 * ADT /arm-io/wdt: reg = 0x0F103020 size 0x10, interrupts = <4>,
@@ -858,6 +887,24 @@
             clock-output-names = "mca_ps";
         };
 
+        /* the headphones' port, I2S0 (device-clocks index 0x28), and SPI2,
+         * the codec's bus (clock-gates id 69, beside SPI1's 68) */
+        i2s0_ps: i2s0-ps@f1010a0 {
+            compatible = "apple,s5l8940x-pmgr-clk-gate";
+            #clock-cells = <0>;
+            reg = <0xf1010a0 0x4>;
+            clocks = <&refclk24mhz>;
+            clock-output-names = "i2s0_ps";
+        };
+
+        spi2_ps: spi2-ps@f1010ec {
+            compatible = "apple,s5l8940x-pmgr-clk-gate";
+            #clock-cells = <0>;
+            reg = <0xf1010ec 0x4>;
+            clocks = <&refclk24mhz>;
+            clock-output-names = "spi2_ps";
+        };
+
         i2s1_ps: i2s1-ps@f1010a4 {
             compatible = "apple,s5l8940x-pmgr-clk-gate";
             #clock-cells = <0>;
@@ -890,11 +937,70 @@
             apple,speaker-amps = <&spk_left>, <&spk_right>;
         };
 
+        /* The headphones and the built-in microphone (docs/research/
+         * p105-cs42l81.md): I2S0 as a clock slave of the CS42L81 in both
+         * directions, its MCLK (12 MHz) offered as this node's clock;
+         * CDMA channels 0x1b (TX, request 1) and 0x1c (RX, request 0), the
+         * ADT's i2s0 dma-channels.  The same AE2, switch, NCO and CDMA
+         * windows as the speakers' node. */
+        audio_hp: audio-controller@4190000 {
+            compatible = "apple,s5l8942x-i2s0-audio";
+            reg = <0x4190000 0x1000>, <0x41e0000 0x1000>,
+                  <0x41a0000 0x1000>, <0xfa01000 0x1000>,
+                  <0xf100110 0x70>, <0x7000000 0x2d000>;
+            reg-names = "i2s", "mcs", "acs", "switch", "nco", "cdma";
+            clocks = <&i2s0_ps>;
+            clock-names = "i2s";
+            #clock-cells = <0>;
+            #sound-dai-cells = <0>;
+            apple,dma-channel = <0x1b 1>;
+            apple,capture-dma-channel = <0x1c 0>;
+            apple,nco-reference-hz = <342000000>;
+            apple,audio-codec = <&hp_codec>;
+        };
+
         /* PowerVR SGX543MP2 (ADT /arm-io/sgx, "gpu,s5l8940x", IRQ 49; the
          * ADT's second window, 0x3f10b000, reads all zero and is left out).
          * Six 16 KiB banks: 0 is broadcast and WRITE-ONLY -- a read hangs
          * the bus -- 1 is the master, 2 + n is core n.  The driver switches
          * the interrupt on only with apple_sgx.irq=1.  docs/research/p105-gpu.md. */
+        /* The video decoder's power: HPERF-NRT (PMGR power state 0x2c) and
+         * VDEC (0x30) under it.  Every time NRT comes on, iOS replays iBoot's
+         * bridge-settings list 1 into the two bridges in front of the block
+         * (post-up: base index, offset, value).  The gate driver names a clock
+         * after its node, so clock-output-names is the node name.
+         * docs/research/p105-vxd.md. */
+        nrt_ps: nrt-ps@f10102c {
+            compatible = "apple,s5l8940x-pmgr-clk-gate";
+            #clock-cells = <0>;
+            reg = <0xf10102c 0x4>, <0x8e00000 0x1000>, <0x8f00000 0x1000>;
+            clocks = <&refclk24mhz>;
+            clock-output-names = "nrt-ps";
+            post-up = <1 0x10 0x1010  1 0x14 0x808  1 0x28 0x1010  1 0x2c 0x808
+                       1 0x00 0x3f3f  1 0x04 0xf0f
+                       2 0x408 0  2 0x408 0x01000001  2 0x408 0x02000002  2 0x408 0x03000003
+                       2 0x40c 0  2 0x40c 0x01000001  2 0x40c 0x02000002  2 0x40c 0x03000003
+                       1 0x48 0  1 0x18 3  1 0x30 3>;
+        };
+
+        vdec_ps: vdec-ps@f101030 {
+            compatible = "apple,s5l8940x-pmgr-clk-gate";
+            #clock-cells = <0>;
+            reg = <0xf101030 0x4>;
+            clocks = <&nrt_ps>;
+            clock-output-names = "vdec-ps";
+        };
+
+        /* The PowerVR VXD390 video decoder (ADT /arm-io/vxd, no IOMMU of its
+         * own: it has an MMU inside), driven by its MTX processor's firmware,
+         * apple/vxd390.fw.  apple-vxd: a V4L2 stateful H.264 decoder. */
+        video-decoder@8100000 {
+            compatible = "apple,s5l8940x-vxd";
+            reg = <0x8100000 0x8000>;
+            interrupts = <50>;
+            clocks = <&nrt_ps>, <&vdec_ps>;
+        };
+
         sgx: gpu@5100000 {
             compatible = "apple,s5l8940x-sgx";
             reg = <0x5100000 0x18000>;
