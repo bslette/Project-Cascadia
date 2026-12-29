@@ -85,6 +85,16 @@
 #define FW_MSG_BASE		0x2000
 #define FW_SIGNATURE_UP		0xa5a5a5a5
 
+/* a ring the firmware describes (offset << 16 | size in words) lies in the
+ * message area, below FW_SIGNATURE; anything else is a core that lost its
+ * state (power cut by suspend to RAM, a reset) */
+static bool fw_ring_ok(u32 buf, u32 r, u32 w)
+{
+	u32 size = buf & 0xffff;
+
+	return size && FW_MSG_BASE + (buf >> 16) + 4 * size <= FW_SIGNATURE && r < size && w < size;
+}
+
 #define MSG_INIT		0x80
 #define MSG_DECODE		0x81
 #define MSG_REPLY		0xc0
@@ -175,6 +185,7 @@ struct vxd_dev {
 	int irq_misses;
 	bool irq_works;
 	u32 errors, recoveries;
+	bool resume_power;		/* powered when the system went to sleep */
 };
 
 enum vxd_state {
@@ -449,8 +460,11 @@ static int vxd_send(struct vxd_dev *vxd, const u32 *m, u32 n)
 	u32 buf = rd(vxd, FW_TOMTX_BUF), base = FW_MSG_BASE + (buf >> 16), size = buf & 0xffff;
 	u32 w = rd(vxd, FW_TOMTX_WR), r, space, i, tries;
 
-	if (!size || n >= size)
+	if (!fw_ring_ok(buf, rd(vxd, FW_TOMTX_RD), w) || n >= size) {
+		dev_err(vxd->dev, "to-MTX ring makes no sense (%08x, wr %u): the core lost its state\n", buf, w);
+		vxd->fw_up = false;
 		return -EIO;
+	}
 	for (tries = 0;; tries++) {
 		r = rd(vxd, FW_TOMTX_RD);
 		space = r > w ? r - w : r - w + size;
@@ -483,8 +497,13 @@ static int vxd_replies(struct vxd_dev *vxd, u16 seq, bool *err)
 	u32 r = rd(vxd, FW_TOHOST_RD), w = rd(vxd, FW_TOHOST_WR);
 	int got = 0;
 
-	if (!size)
+	if (!fw_ring_ok(buf, r, w)) {
+		if (size)
+			dev_err(vxd->dev, "to-host ring makes no sense (%08x, %u/%u): the core lost its state\n",
+				buf, r, w);
+		vxd->fw_up = false;
 		return 0;
+	}
 	while (r != w) {
 		u32 m[8] = { 0 }, n, i, type;
 
@@ -1678,7 +1697,8 @@ static int vxd_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_mem;
 
-	vxd->wq = alloc_ordered_workqueue(VXD_NAME, WQ_MEM_RECLAIM);
+	/* freezable: no decode while the system sleeps (vxd_suspend) */
+	vxd->wq = alloc_ordered_workqueue(VXD_NAME, WQ_MEM_RECLAIM | WQ_FREEZABLE);
 	if (!vxd->wq) {
 		ret = -ENOMEM;
 		goto err_mem;
@@ -1742,12 +1762,47 @@ static const struct of_device_id vxd_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, vxd_of_match);
 
+/*
+ * Suspend to RAM powers the SoC off: the core comes back reset, its firmware
+ * gone.  The decoder is powered off for the sleep (its work queue is frozen
+ * by then) and on again after it if it was in use; the firmware is booted
+ * again with the next decode, as after an error.
+ */
+static int vxd_suspend(struct device *dev)
+{
+	struct vxd_dev *vxd = dev_get_drvdata(dev);
+
+	mutex_lock(&vxd->hw_lock);
+	vxd->resume_power = vxd->powered;
+	vxd_power_off(vxd);
+	mutex_unlock(&vxd->hw_lock);
+	return 0;
+}
+
+static int vxd_resume(struct device *dev)
+{
+	struct vxd_dev *vxd = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&vxd->hw_lock);
+	if (vxd->resume_power)
+		ret = vxd_power_on(vxd);
+	vxd->fw_up = false;
+	mutex_unlock(&vxd->hw_lock);
+	if (ret)
+		dev_err(dev, "power on after the sleep: %d\n", ret);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vxd_pm_ops, vxd_suspend, vxd_resume);
+
 static struct platform_driver vxd_driver = {
 	.probe = vxd_probe,
 	.remove = vxd_remove,
 	.driver = {
 		.name = VXD_NAME,
 		.of_match_table = vxd_of_match,
+		.pm = pm_sleep_ptr(&vxd_pm_ops),
 	},
 };
 module_platform_driver(vxd_driver);
