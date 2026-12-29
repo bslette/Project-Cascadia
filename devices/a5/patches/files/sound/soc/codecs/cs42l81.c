@@ -602,6 +602,17 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 	return devm_snd_soc_register_component(dev, &cs42l81_component, &cs42l81_dai, 1);
 }
 
+/* A reboot or power-off: down as for a sleep, or the headphones clunk */
+static void cs42l81_spi_shutdown(struct spi_device *spi)
+{
+	struct cs42l81 *c = spi_get_drvdata(spi);
+
+	if (!c || !c->up)
+		return;
+	cancel_delayed_work_sync(&c->jack_work);
+	cs42l81_quiet(c, "shutdown");
+}
+
 static const struct of_device_id cs42l81_of_match[] = {
 	{ .compatible = "cirrus,cs42l81" },
 	{ }
@@ -621,6 +632,7 @@ static struct spi_driver cs42l81_spi_driver = {
 		.dev_groups = cs42l81_groups,
 	},
 	.probe = cs42l81_spi_probe,
+	.shutdown = cs42l81_spi_shutdown,
 	.id_table = cs42l81_id,
 };
 module_spi_driver(cs42l81_spi_driver);
