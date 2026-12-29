@@ -422,6 +422,56 @@ static int cs42l81_component_probe(struct snd_soc_component *comp)
 	return 0;
 }
 
+/*
+ * iOS's powerDown (12H321 0x8078636c), its 0x19 volume writes taken as the
+ * mute: the analog stages down, then the power-down request (0x0006 bits
+ * 0 and 2), PDN_DONE (0x002f bit 7) waited for, 0x0006 bit 6, and the soft
+ * reset, so that the codec sleeps in its reset state.
+ */
+static void cs42l81_power_down(struct cs42l81 *c)
+{
+	static const u16 ana[] = { 0x0227, 0x0228, 0x0229, 0x022a };
+	unsigned int i, n;
+	u8 v = 0;
+
+	for (i = 0; i < ARRAY_SIZE(ana); i++)
+		cs42l81_write(c, ana[i], 0x40);
+	cs42l81_write(c, CS42L81_HP_VOL, 0x80);
+	cs42l81_write(c, 0x0226, 0x80);
+	cs42l81_write(c, 0x0232, 0x19);
+	cs42l81_write(c, 0x0220, 0x28);
+	cs42l81_write(c, 0x022e, 0x18);
+	cs42l81_read(c, 0x002f, &v);		/* a stale PDN_DONE cleared */
+	cs42l81_read(c, 0x0006, &v);
+	cs42l81_write(c, 0x0006, v | 0x05);
+	for (n = 0; n < 100; n++) {
+		if (cs42l81_read(c, 0x002f, &v) || (v & 0x80))
+			break;
+		msleep(10);
+	}
+	if (!(v & 0x80))
+		dev_warn(c->dev, "power-down: no PDN_DONE after %u ms\n", n * 10);
+	else
+		dev_info(c->dev, "power-down: PDN_DONE after %u ms\n", n * 10);
+	cs42l81_read(c, 0x0006, &v);
+	cs42l81_write(c, 0x0006, v | 0x40);
+	msleep(10);
+	cs42l81_write(c, 0x9901, 0xa5);
+}
+
+/*
+ * The headphones down without a pop, before the codec's MCLK or power goes:
+ * a codec left running clunks as either goes, and the soft reset of a
+ * running one is louder still.
+ */
+static void cs42l81_quiet(struct cs42l81 *c, const char *why)
+{
+	mutex_lock(&c->lock);
+	cs42l81_power_down(c);
+	mutex_unlock(&c->lock);
+	dev_dbg(c->dev, "%s: the codec powered down\n", why);
+}
+
 static void cs42l81_component_remove(struct snd_soc_component *comp)
 {
 	struct cs42l81 *c = snd_soc_component_get_drvdata(comp);
@@ -429,16 +479,54 @@ static void cs42l81_component_remove(struct snd_soc_component *comp)
 	if (!c->up)
 		return;
 	cancel_delayed_work_sync(&c->jack_work);
+	cs42l81_quiet(c, "unbind");			/* before MCLK goes */
 	mutex_lock(&c->lock);
-	cs42l81_write(c, CS42L81_HP_VOL, 0x80);		/* quiet before MCLK goes */
 	c->up = false;
 	mutex_unlock(&c->lock);
 	clk_disable_unprepare(c->mclk);
 }
 
+/*
+ * Suspend to RAM: the codec loses its set-up with the SoC's power (and its
+ * MCLK for the sleep: s5l-audio writes that again before this runs).  It is
+ * quieted first, and after the sleep set up again as at probe -- the
+ * sequence's soft reset first -- with its levels, and the jack looked at.
+ */
+static int cs42l81_component_suspend(struct snd_soc_component *comp)
+{
+	struct cs42l81 *c = snd_soc_component_get_drvdata(comp);
+
+	if (!c->up)
+		return 0;
+	cancel_delayed_work_sync(&c->jack_work);
+	cs42l81_quiet(c, "suspend");
+	return 0;
+}
+
+static int cs42l81_component_resume(struct snd_soc_component *comp)
+{
+	struct cs42l81 *c = snd_soc_component_get_drvdata(comp);
+	int ret;
+
+	if (!c->up)
+		return 0;
+	mutex_lock(&c->lock);
+	ret = cs42l81_check_id(c);
+	ret = ret ?: cs42l81_run(c, cs42l81_init_seq, ARRAY_SIZE(cs42l81_init_seq));
+	ret = ret ?: cs42l81_set_hp_vol(c);
+	ret = ret ?: cs42l81_set_mic_vol(c);
+	mutex_unlock(&c->lock);
+	if (ret)
+		dev_err(c->dev, "set-up after the sleep: %d\n", ret);
+	queue_delayed_work(system_power_efficient_wq, &c->jack_work, 0);
+	return ret;
+}
+
 static const struct snd_soc_component_driver cs42l81_component = {
 	.name = "cs42l81",
 	.probe = cs42l81_component_probe,
+	.suspend = cs42l81_component_suspend,
+	.resume = cs42l81_component_resume,
 	.remove = cs42l81_component_remove,
 	.controls = cs42l81_controls,
 	.num_controls = ARRAY_SIZE(cs42l81_controls),
@@ -448,6 +536,44 @@ static const struct snd_soc_component_driver cs42l81_component = {
 	.num_dapm_routes = ARRAY_SIZE(cs42l81_routes),
 	.endianness = 1,
 };
+
+/*
+ * A codec register by hand, for bring-up: `echo 000e e0 > reg` writes,
+ * `echo 000e > reg` reads it into the log.  Only the codec, on its own bus.
+ */
+static ssize_t reg_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct cs42l81 *c = dev_get_drvdata(dev);
+	unsigned int reg, val;
+	u8 v;
+	int n, ret;
+
+	if (!c || !c->up)
+		return -ENODEV;
+	n = sscanf(buf, "%x %x", &reg, &val);
+	if (n < 1 || reg > 0xffff || (n == 2 && val > 0xff))
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	if (n == 2) {
+		ret = cs42l81_write(c, reg, val);
+		v = val;
+	} else {
+		ret = cs42l81_read(c, reg, &v);
+	}
+	mutex_unlock(&c->lock);
+	if (ret)
+		return ret;
+	dev_info(dev, "reg %04x %s %02x\n", reg, n == 2 ? "<-" : "=", v);
+	return count;
+}
+static DEVICE_ATTR_WO(reg);
+
+static struct attribute *cs42l81_attrs[] = {
+	&dev_attr_reg.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(cs42l81);
 
 static int cs42l81_spi_probe(struct spi_device *spi)
 {
@@ -492,6 +618,7 @@ static struct spi_driver cs42l81_spi_driver = {
 	.driver = {
 		.name = "cs42l81",
 		.of_match_table = cs42l81_of_match,
+		.dev_groups = cs42l81_groups,
 	},
 	.probe = cs42l81_spi_probe,
 	.id_table = cs42l81_id,
